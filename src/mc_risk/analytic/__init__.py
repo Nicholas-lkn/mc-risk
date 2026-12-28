@@ -11,6 +11,10 @@ from mc_risk.analytic.black_scholes import (
     digital_price,
     digital_vega,
 )
+from mc_risk.analytic.first_passage import (
+    prob_hit_lower_barrier,
+    prob_hit_lower_barrier_discrete,
+)
 from mc_risk.analytic.heston import heston_cf, heston_price
 from mc_risk.analytic.merton import merton_price
 
@@ -30,4 +34,6 @@ __all__ = [
     "heston_cf",
     "heston_price",
     "merton_price",
+    "prob_hit_lower_barrier",
+    "prob_hit_lower_barrier_discrete",
 ]
