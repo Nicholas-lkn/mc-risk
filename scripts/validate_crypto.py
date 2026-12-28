@@ -1,4 +1,4 @@
-"""Build docs/crypto_defi.md: crypto market risk results and checks.
+"""Build docs/crypto_defi.md: crypto market risk and DeFi liquidation risk.
 
 Usage: uv run python scripts/download_data.py      (stock prices, needs the data extra)
        uv run python scripts/download_crypto.py    (BTC and ETH prices)
@@ -17,7 +17,22 @@ from pathlib import Path
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
+from scipy import stats
 
+from mc_risk.analytic import prob_hit_lower_barrier, prob_hit_lower_barrier_discrete
+from mc_risk.defi import (
+    AAVE_V3_WETH,
+    GbmModel,
+    Loan,
+    MertonModel,
+    bad_debt_after_liquidation,
+    fit_gbm,
+    fit_merton,
+    historical_breach_frequency,
+    max_ltv_within_budget,
+    merton_log_likelihood,
+    simulate_liquidation_risk,
+)
 from mc_risk.risk import (
     CRYPTO,
     CRYPTO_DAYS,
@@ -52,6 +67,12 @@ METHODS = {
     "gaussian-mc": "Gaussian Monte Carlo",
     "student-t-mc": "Student-t Monte Carlo",
 }
+HORIZONS = (1, 7, 30)
+LTV_GRID = [round(0.30 + 0.01 * i, 2) for i in range(52)]  # 30% to the 81% Aave maximum
+LTV_TABLE = [0.40, 0.50, 0.60, 0.70, 0.75, 0.81]
+BASE = {"delay_steps": 1, "slippage": 0.01}  # one hour, 1%
+BASE_LTV = 0.75
+RARE_JUMPS = 12  # cap on jumps per year in the crash-oriented fit
 W_CRYPTO = np.array([CRYPTO_WEIGHTS[c] for c in CRYPTO])
 W_STOCK = np.array([DEFAULT_WEIGHTS[t] for t in PORTFOLIO])
 
@@ -314,6 +335,334 @@ def plot_backtests(rep: Report, backtests: dict) -> None:
     rep.add()
 
 
+def probability(p: float, n_paths: int) -> str:
+    """Percentage, or a 95% upper bound (3 / n) when the event never happened."""
+    if p == 0:
+        return f"none seen (<{3 / n_paths:.3%})"
+    return f"{p:.2%}" if p >= 5e-5 else "<0.01%"
+
+
+def basis_points(mean: float, se: float, n_events: int) -> str:
+    if n_events == 0:
+        return "none seen"
+    if mean * 1e4 < 0.005:
+        return f"<0.01 ({n_events:,})"
+    return f"{mean * 1e4:.2f} ± {1.96 * se * 1e4:.2f} ({n_events:,})"
+
+
+def run_simulation(args: tuple) -> pd.DataFrame:
+    model, ltvs, horizons, options = args
+    return simulate_liquidation_risk(model, ltvs, horizons, **options)
+
+
+def best_log_likelihood(x: np.ndarray, m: MertonModel) -> float:
+    """Log-likelihood at the fitted jump settings, maximized again over the daily mean."""
+    means = np.linspace(x.mean() - x.std() / 5, x.mean() + x.std() / 5, 81)
+    return max(merton_log_likelihood(x, a, m.sigma, m.lam, m.mu_j, m.delta) for a in means)
+
+
+def lending_risk(rep: Report) -> None:
+    eth = load_all()["BTC/ETH, every day, USD"][0]["ETH"]
+    closes = load_crypto_prices(CRYPTO_FILE).loc[: eth.index[-1], "ETH"]
+    x = np.log(closes).diff().dropna().to_numpy()
+    mkt, price = AAVE_V3_WETH, float(closes.iloc[-1])
+    rep.add("## 2. DeFi lending: liquidation risk")
+    rep.add()
+    rep.add(
+        f"Loan: ETH collateral, USDC debt, USDC taken as exactly 1 USD. Protocol settings: "
+        f"{mkt.source}, read on {mkt.as_of}. Maximum LTV {mkt.max_ltv:.0%}, liquidation "
+        f"threshold {mkt.liquidation_threshold:.0%}, liquidation bonus "
+        f"{mkt.liquidation_bonus:.0%}, of which the protocol keeps {mkt.protocol_fee:.0%}."
+    )
+    rep.add()
+    loan = Loan(10.0, BASE_LTV * 10 * price)
+    trigger = loan.liquidation_price(mkt)
+    underwater = loan.debt / loan.collateral / mkt.bad_debt_ltv
+    rep.add(
+        f"### 2.1 Worked example at an ETH price of {price:,.2f} USD ({closes.index[-1].date()})"
+    )
+    rep.add()
+    rep.table(
+        ["Quantity", "Value"],
+        [
+            ["Collateral", f"{loan.collateral:.0f} ETH = {loan.collateral * price:,.0f} USD"],
+            ["Debt", f"{loan.debt:,.0f} USDC"],
+            ["Loan-to-value (LTV)", f"{loan.ltv(price):.0%}"],
+            ["Health factor", f"{loan.health_factor(price, mkt):.2f}"],
+            ["Price where liquidation starts", f"{trigger:,.2f} ({trigger / price - 1:+.1%})"],
+            [
+                "ETH price where bad debt starts",
+                f"{underwater:,.2f} ({underwater / price - 1:+.1%})",
+            ],
+            ["Further fall between the two", f"{underwater / trigger - 1:+.1%}"],
+            ["Slippage at which liquidators lose money", f"{mkt.max_profitable_slippage:.2%}"],
+        ],
+    )
+
+    rep.add("### 2.2 Price models fitted to daily ETH returns")
+    rep.add()
+    gbm, merton, rare = fit_gbm(x), fit_merton(x), fit_merton(x, max_lam=RARE_JUMPS)
+    models = {"GBM": gbm, "Merton, best fit": merton, "Merton, rare jumps": rare}
+    gbm_ll = float(stats.norm.logpdf(x, x.mean(), gbm.sigma / np.sqrt(CRYPTO_DAYS)).sum())
+    rows = [["GBM", f"{gbm.sigma:.1%}", f"{gbm.sigma:.1%}", "", "", "", f"{gbm_ll:,.1f}"]]
+    for name in list(models)[1:]:
+        m = models[name]
+        ll = best_log_likelihood(x, m)
+        cells = [f"{m.sigma:.1%}", f"{m.lam:.0f}", f"{m.mu_j:+.2%}", f"{m.delta:.1%}", f"{ll:,.1f}"]
+        rows.append([name, f"{m.total_vol:.1%}", *cells])
+    rep.table(
+        [
+            "Model",
+            "Total volatility",
+            "Diffusion volatility",
+            "Jumps per year",
+            "Mean log jump",
+            "Jump volatility",
+            "Log-likelihood",
+        ],
+        rows,
+    )
+    worst = float(eth.min())
+    halves = [fit_merton(part) for part in np.array_split(x, 2)]
+    rep.add(
+        f"The best-fitting Merton model has about {merton.lam:.0f} jumps a year. These are not "
+        "crashes. They are a way to make ordinary days fat-tailed. Its jumps are too small to "
+        f"explain the worst day in the sample ({worst:.1%} on {eth.idxmin().date()}). The "
+        f"rare-jump version is capped at {RARE_JUMPS} jumps a year, a judgement call. It fits "
+        "typical days worse, as its log-likelihood shows, but produces crash-sized moves. The "
+        f"fit is also unstable: the first and second halves of the sample give "
+        f"{halves[0].lam:.0f} and {halves[1].lam:.0f} jumps a year, and "
+        f"total volatility of {halves[0].total_vol:.0%} and {halves[1].total_vol:.0%}."
+    )
+    rep.add()
+    rep.add(
+        "All simulations use hourly steps and assume the expected ETH price does not change (zero "
+        "growth rate). Hourly moves are inferred from daily data, not observed."
+    )
+    rep.add()
+
+    n_check, n_grid = 400_000, 100_000
+    check_ltvs = [0.60, 0.70, 0.75, 0.81]
+    sim = {**BASE, "n_paths": n_check, "seed": 21}
+    grid = {**BASE, "n_paths": n_grid, "seed": 22}
+    options = {"n_paths": n_check, "seed": 23}
+    delays, slips = [0, 1, 6, 24], [0.0, 0.01, 0.03, 0.05, 0.10]
+    pure = GbmModel(gbm.sigma)
+    jobs = {"check": (pure, check_ltvs, HORIZONS, sim)}
+    jobs |= {("grid", name): (m, LTV_GRID, HORIZONS, grid) for name, m in models.items()}
+    for d in delays:
+        jobs["delay", d] = (rare, [BASE_LTV], [30], {**options, **BASE, "delay_steps": d})
+    for s in slips:
+        jobs["slip", s] = (rare, [BASE_LTV], [30], {**options, **BASE, "slippage": s})
+    daily = {"steps_per_day": 1, "delay_steps": 0, "slippage": 0.0, "n_paths": n_check, "seed": 24}
+    for name, m in models.items():
+        jobs["daily", name] = (m, LTV_TABLE, HORIZONS, daily)
+    with ProcessPoolExecutor(max_workers=4) as pool:
+        out = dict(zip(jobs, pool.map(run_simulation, jobs.values()), strict=True))
+
+    rep.add("### 2.3 Check: GBM liquidation probability against a known answer")
+    rep.add()
+    n_cells = len(out["check"])
+    rep.add(
+        "Liquidation starts when ETH first falls to LTV / threshold times its starting price. For "
+        "GBM this first-passage probability has a closed form if the price is watched "
+        "continuously. The simulation checks once an hour, so it misses dips between checks. The "
+        "Broadie-Glasserman-Kou (BGK) shift corrects for that approximately, and numerical "
+        "integration gives the hourly answer without that approximation. The check is an exact "
+        f"binomial test against the last one, {n_check:,} paths, with a 1% level shared across "
+        f"{n_cells} cells. The cells share paths, so they are not independent checks."
+    )
+    rep.add()
+    rows = []
+    for r in out["check"].itertuples():
+        args = (
+            1.0,
+            r.ltv / mkt.liquidation_threshold,
+            0.0,
+            gbm.sigma,
+            r.horizon_days / CRYPTO_DAYS,
+        )
+        steps = 24 * r.horizon_days
+        exact = prob_hit_lower_barrier_discrete(*args, steps)
+        hits = round(r.p_liquidatable * n_check)
+        p_value = stats.binomtest(hits, n_check, exact).pvalue
+        rows.append(
+            [
+                f"{r.ltv:.0%}",
+                r.horizon_days,
+                f"{prob_hit_lower_barrier(*args):.3%}",
+                f"{prob_hit_lower_barrier(*args, n_monitor=steps):.3%}",
+                f"{exact:.3%}",
+                f"{r.p_liquidatable:.3%}",
+                f"{r.p_liquidatable_se:.3%}",
+                f"{p_value:.3f}",
+                rep.verdict(p_value > 0.01 / n_cells),
+            ]
+        )
+    rep.table(
+        [
+            "LTV",
+            "Days",
+            "Continuous formula",
+            "BGK corrected",
+            "Exact hourly",
+            "Simulation",
+            "Std error",
+            "p-value",
+            "",
+        ],
+        rows,
+    )
+
+    rep.add("### 2.4 Results by starting LTV")
+    rep.add()
+    rep.add(
+        f"Base case: {BASE['delay_steps']} hour between a loan becoming unsafe and its "
+        f"liquidation, {BASE['slippage']:.0%} slippage. Both are assumptions, not measurements. "
+        f"{n_grid:,} paths per model. The probability is the chance that the loan is liquidated "
+        "within the horizon."
+    )
+    rep.add()
+    rows, debt_rows = [], []
+    for ltv in LTV_TABLE:
+        row, debt = [f"{ltv:.0%}"], [f"{ltv:.0%}"]
+        for name in models:
+            g = out["grid", name]
+            for h in HORIZONS:
+                cell = g[(g["ltv"] == ltv) & (g["horizon_days"] == h)].iloc[0]
+                row.append(probability(cell["p_liquidated"], n_grid))
+                if name != "GBM":
+                    n_bad = int(cell["n_bad_debt"])
+                    debt.append(basis_points(cell["bad_debt"], cell["bad_debt_se"], n_bad))
+        rows.append(row)
+        debt_rows.append(debt)
+    short = {"GBM": "GBM", "Merton, best fit": "Best fit", "Merton, rare jumps": "Rare jumps"}
+    rep.table(["LTV"] + [f"{short[m]} {h}d" for m in models for h in HORIZONS], rows)
+    gbm_events = int(out["grid", "GBM"]["n_bad_debt"].sum())
+    rep.add(
+        "Expected bad debt in basis points of the amount lent (1 basis point is 0.01%), with a 95% "
+        "margin and the number of paths that had any. GBM is left out: it produced "
+        f"{gbm_events or 'no'} bad-debt events at any LTV or horizon, because without jumps ETH "
+        "almost never falls far enough within the delay."
+    )
+    rep.add()
+    names = list(models)[1:]
+    rep.table(["LTV"] + [f"{short[m]} {h}d" for m in names for h in HORIZONS], debt_rows)
+    rep.add(
+        "A higher LTV always raises the chance of liquidation, but it does not always raise "
+        "expected bad debt. A loan that starts close to the threshold is often liquidated by a "
+        "small dip and is closed before a crash arrives. A slightly safer loan stays open and can "
+        "be caught by the crash. Bad debt per loan is therefore not enough on its own to choose a "
+        "limit."
+    )
+    rep.add()
+    plot_lending(rep, out, models)
+
+    rep.add("### 2.5 Choosing a starting LTV")
+    rep.add()
+    rep.add(
+        "Highest starting LTV, in steps of 1%, whose liquidation probability stays within the "
+        "borrower's limit. The upper end of a 95% interval is used."
+    )
+    rep.add()
+    rows = []
+    for budget in (0.01, 0.05, 0.10):
+        for h in HORIZONS:
+            limits = [max_ltv_within_budget(out["grid", m], h, budget) for m in models]
+            rows.append([f"{budget:.0%}", h, *(f"{v:.0%}" if v else "below 30%" for v in limits)])
+    rep.table(["Accepted probability", "Days", *models], rows)
+
+    rep.add(f"### 2.6 Effect of delay and slippage ({BASE_LTV:.0%} LTV, 30 days, rare jumps)")
+    rep.add()
+    rows = []
+    for key, r in out.items():
+        if key[0] in ("delay", "slip"):
+            r = r.iloc[0]
+            label = f"Delay {key[1]} h" if key[0] == "delay" else f"Slippage {key[1]:.0%}"
+            debt = basis_points(r["bad_debt"], r["bad_debt_se"], int(r["n_bad_debt"]))
+            rows.append([label, f"{r['p_liquidatable']:.1%}", f"{r['p_liquidated']:.1%}", debt])
+    rep.table(
+        ["Changed input", "Becomes liquidatable", "Is liquidated", "Expected bad debt (bp)"], rows
+    )
+    rep.add(
+        f"Slippage acts like a switch in this model. Below {mkt.max_profitable_slippage:.2%} the "
+        "liquidator absorbs it out of the bonus and the protocol's result does not change. Above "
+        "it, liquidating loses money, nobody acts, and the loan stays exposed until the horizon. "
+        "Loans still unsafe then are valued at the slipped price."
+    )
+    rep.add()
+
+    rep.add("### 2.7 Crash test and history")
+    rep.add()
+    rep.add(
+        "Bad debt as a share of the loan if ETH falls instantly, before anyone can liquidate. This "
+        "needs no probability model."
+    )
+    rep.add()
+    drops = [-0.20, -0.30, -0.40, worst]
+    heads = [f"{d:.0%}" for d in drops[:3]] + [f"{worst:.1%} (worst day in sample)"]
+    rows = []
+    for ltv in LTV_TABLE:
+        shares = [float(bad_debt_after_liquidation(ltv / (1 + d), mkt)) for d in drops]
+        rows.append([f"{ltv:.0%}", *(f"{v:.1%}" for v in shares)])
+    rep.table(["LTV", *heads], rows)
+    rep.add(
+        "Share of past start dates from which the loan would have become liquidatable, next to "
+        "each model. Everything in this table is checked once a day at the close, so it is lower "
+        "than the hourly results."
+    )
+    rep.add()
+    rows = []
+    for r in out["daily", "GBM"].itertuples():
+        past = historical_breach_frequency(
+            closes.to_numpy(), r.ltv, r.horizon_days, mkt.liquidation_threshold
+        )
+        sims = [out["daily", m].loc[r.Index, "p_liquidatable"] for m in models]
+        cells = [probability(v, n_check) for v in sims]
+        rows.append([f"{r.ltv:.0%}", r.horizon_days, f"{past:.2%}", *cells])
+    rep.table(["LTV", "Days", "History", *models], rows)
+    rep.add(
+        f"The history covers {len(closes):,} daily closes. Its windows overlap, so it holds only "
+        f"about {len(closes) // 30} separate 30-day periods, and ETH rose from "
+        f"{closes.iloc[0]:,.0f} to {closes.iloc[-1]:,.0f} USD over the sample while the models "
+        "assume no growth. The comparison is a sanity check, not a test."
+    )
+    rep.add()
+    rep.add(
+        "Limitations: volatility is constant, but real volatility clusters, so risk is overstated "
+        "in calm periods and understated in stressed ones; one liquidation closes the whole loan, "
+        "while Aave V3 usually limits a liquidation to 50% of the debt unless the health factor "
+        "is at or below 0.95 or the position is small; slippage is a fixed number and does not "
+        "grow with the size of the sale or with other liquidations; interest, gas costs, oracle "
+        "errors and USDC losing its peg are ignored; the borrower never adds collateral or "
+        "repays; results are for one loan, not a portfolio of loans that fail together."
+    )
+    rep.add()
+
+
+def plot_lending(rep: Report, out: dict, models: dict) -> None:
+    fig, axes = plt.subplots(1, 2, figsize=(9.5, 4))
+    rare = out["grid", "Merton, rare jumps"]
+    for h, colour in zip(HORIZONS, (GREEN, ORANGE, BLUE), strict=True):
+        r = rare[rare["horizon_days"] == h]
+        label = f"{h} day" + ("s" if h > 1 else "")
+        axes[0].plot(r["ltv"] * 100, r["p_liquidated"] * 100, color=colour, label=label)
+    axes[0].set_title("Chance of liquidation (rare-jump model)", loc="left", fontsize=10)
+    axes[0].set_ylabel("Probability (%)")
+    for name, colour in zip(models, (GREEN, ORANGE, BLUE), strict=True):
+        g = out["grid", name]
+        r = g[g["horizon_days"] == 30]
+        axes[1].plot(r["ltv"] * 100, r["bad_debt"] * 1e4, color=colour, label=name)
+    axes[1].set_title("Expected bad debt over 30 days", loc="left", fontsize=10)
+    axes[1].set_ylabel("Basis points of the loan")
+    for ax in axes:
+        ax.set_xlabel("Starting LTV (%)")
+        ax.legend(frameon=False, fontsize=8)
+    savefig(fig, "defi_ltv_sweep.png")
+    rep.add("![Liquidation risk by starting LTV](img/defi_ltv_sweep.png)")
+    rep.add()
+
+
 def main() -> int:
     rep = Report()
     rep.add("# Crypto and DeFi risk report")
@@ -324,6 +673,7 @@ def main() -> int:
     )
     rep.add()
     market_risk(rep)
+    lending_risk(rep)
     rep.lines.insert(4, f"**Result: {rep.passed} checks passed, {rep.failed} failed.**\n")
     out = ROOT / "docs" / "crypto_defi.md"
     out.write_text("\n".join(rep.lines).rstrip() + "\n")
