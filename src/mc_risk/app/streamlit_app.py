@@ -77,7 +77,7 @@ with pricer_tab:
 
     with right:
         res, ref, ref_name = price(model, payoff, method, p, int(n_paths), int(seed))
-        m1, m2, m3, m4 = st.columns(4)
+        m1, m2, m3, m4 = st.columns([2, 2, 3.4, 1.8])  # the interval needs the room
         m1.metric("Price", f"{res.price:.4f}")
         m2.metric("Std error", f"{res.std_error:.5f}")
         m3.metric("99% CI", f"[{res.ci99[0]:.4f}, {res.ci99[1]:.4f}]")
